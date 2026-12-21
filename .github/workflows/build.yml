@@ -1,0 +1,266 @@
+# Build the unified Rock / Stone Android Mesa library package.
+name: Android Mesa library package
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build.yml"
+      - "scripts/**"
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: Mesa fork branch, tag, or commit
+        required: true
+        default: main
+        type: string
+      ndk_version:
+        description: Android NDK package version
+        required: true
+        default: 28.2.13676358
+        type: string
+
+concurrency:
+  group: mesa-rock-stone-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout build configuration
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison flex meson ninja-build clang llvm lld libclang-dev \
+            libllvmspirvlib-18-dev spirv-tools spirv-headers \
+            libdisplay-info-dev libudev-dev libdrm-dev libelf-dev \
+            libexpat1-dev libwayland-dev python3-mako python3-numpy \
+            python3-ply python3-yaml python3-jinja2 python3-packaging \
+            python3-setuptools python3-wheel pkg-config zlib1g-dev \
+            libzstd-dev zip unzip patchelf
+          python3 -m pip install --user --break-system-packages 'meson>=1.4,<2'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android SDK and NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install requested NDK
+        env:
+          NDK_VERSION: ${{ inputs.ndk_version || '28.2.13676358' }}
+        run: sdkmanager "ndk;${NDK_VERSION}"
+
+      - name: Export NDK path
+        env:
+          NDK_VERSION: ${{ inputs.ndk_version || '28.2.13676358' }}
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Checkout Mesa fork
+        env:
+          MESA_REF: ${{ inputs.mesa_ref || 'main' }}
+        run: |
+          git clone --filter=blob:none https://github.com/Anomali1304/mesa-mobile.git mesa
+          git -C mesa checkout "$MESA_REF"
+          git -C mesa rev-parse HEAD | tee mesa-commit.txt
+
+      - name: Fetch shared Rock / Stone vendor libraries
+        run: |
+          git clone --depth=1 --branch lineage-23.2 \
+            https://github.com/Asmodeus7999/proprietary_vendor_xiaomi_rock.git vendor-rock
+          mkdir -p device-sysroot/lib/aarch64-linux-android \
+                   device-sysroot/lib/armv7a-linux-androideabi \
+                   device-sysroot/pkgconfig/aarch64-linux-android \
+                   device-sysroot/pkgconfig/armv7a-linux-androideabi \
+                   device-sysroot/include
+          test -d vendor-rock/proprietary/vendor/lib64
+          test -d vendor-rock/proprietary/vendor/lib
+          find vendor-rock/proprietary/vendor/lib64 -type f -name '*.so' -print0 |
+            xargs -0 -r -I{} cp -L "{}" device-sysroot/lib/aarch64-linux-android/
+          find vendor-rock/proprietary/vendor/lib -type f -name '*.so' -print0 |
+            xargs -0 -r -I{} cp -L "{}" device-sysroot/lib/armv7a-linux-androideabi/
+          echo "Copied ARM64 vendor .so: $(find device-sysroot/lib/aarch64-linux-android -maxdepth 1 -type f -name '*.so' | wc -l)"
+          echo "Copied ARM32 vendor .so: $(find device-sysroot/lib/armv7a-linux-androideabi -maxdepth 1 -type f -name '*.so' | wc -l)"
+          test "$(find device-sysroot/lib/aarch64-linux-android -maxdepth 1 -type f -name '*.so' | wc -l)" -gt 0
+          test "$(find device-sysroot/lib/armv7a-linux-androideabi -maxdepth 1 -type f -name '*.so' | wc -l)" -gt 0
+          for abi in aarch64-linux-android armv7a-linux-androideabi; do
+            pc_dir="device-sysroot/pkgconfig/$abi"
+            for spec in "log:1" "cutils:1" "expat:2.6.2" "hardware:1" "nativewindow:1" "sync:1" "zlib:1.3" "libelf:0.190" "android.hardware.graphics.mapper:4.0"; do
+              name="${spec%%:*}"
+              version="${spec#*:}"
+              printf 'Name: %s\nDescription: Android platform dependency\nVersion: %s\n' "$name" "$version" > "$pc_dir/$name.pc"
+              case "$name" in                cutils) printf 'Libs: -lcutils\n' >> "$pc_dir/$name.pc" ;;
+                android.hardware.graphics.mapper) printf 'Libs: -landroid.hardware.graphics.mapper@4.0 -lgralloctypes -lhidlbase -lbinder_ndk -lutils -lbase -lc++\n' >> "$pc_dir/$name.pc" ;;
+
+                log) printf 'Libs: -llog\n' >> "$pc_dir/$name.pc" ;;
+                hardware) printf 'Libs: -lhardware\n' >> "$pc_dir/$name.pc" ;;
+                nativewindow) printf 'Libs: -lnativewindow\n' >> "$pc_dir/$name.pc" ;;
+                libdrm) printf 'Cflags: -I/usr/include/libdrm\nLibs: -ldrm\n' >> "$pc_dir/$name.pc" ;;
+                sync) printf 'Libs: -lsync\n' >> "$pc_dir/$name.pc" ;;
+                zlib) printf 'Libs: -lz\n' >> "$pc_dir/$name.pc" ;;
+              esac
+            done
+          done
+          # Stage architecture-neutral LibDRM headers inside the Android build sysroot.
+          mkdir -p device-sysroot/include/libdrm
+          if [[ -d /usr/include/libdrm ]]; then
+            cp -a /usr/include/libdrm/. device-sysroot/include/libdrm/
+          fi
+          for header in xf86drm.h xf86drmMode.h; do
+            if [[ -f "/usr/include/$header" ]]; then
+              cp -a "/usr/include/$header" device-sysroot/include/libdrm/
+            fi
+          done
+          test -f device-sysroot/include/libdrm/xf86drm.h
+          echo "Staged LibDRM headers: $(find device-sysroot/include/libdrm -maxdepth 1 -type f | wc -l)"
+          # Android 16 exposes sync_file ioctls in the NDK, while Mesa's
+          # Linux compatibility path still includes the legacy libsync.h API.
+          # Implement the two required helpers directly over the kernel ABI.
+          cat > device-sysroot/include/libsync.h <<'EOF_SYNC'
+          #ifndef MESA_ANDROID_LIBSYNC_COMPAT_H
+          #define MESA_ANDROID_LIBSYNC_COMPAT_H
+          #include <errno.h>
+          #include <poll.h>
+          #include <stdint.h>
+          #include <sys/ioctl.h>
+          #include <linux/sync_file.h>
+          static inline int sync_wait(int fd, int timeout)
+          {
+              struct pollfd pfd = { .fd = fd, .events = POLLIN };
+              int ret;
+              do {
+                  ret = poll(&pfd, 1, timeout);
+              } while (ret < 0 && errno == EINTR);
+              return ret > 0 ? 0 : (ret == 0 ? -ETIME : -errno);
+          }
+          static inline int sync_merge(const char *name, int fd1, int fd2)
+          {
+              struct sync_merge_data data = {0};
+              if (name) {
+                  unsigned int i;
+                  for (i = 0; i < sizeof(data.name) - 1 && name[i]; ++i)
+                      data.name[i] = name[i];
+              }
+              data.fd2 = fd2;
+              data.fence = -1;
+              if (ioctl(fd1, SYNC_IOC_MERGE, &data) < 0)
+                  return -errno;
+              return data.fence;
+          }
+          #endif
+          EOF_SYNC
+          test -s device-sysroot/include/libsync.h
+          echo "Staged Android libsync compatibility header"
+          # Use the shared Rock / Stone vendor/system libraries from the staged sysroot.
+          # Do not replace them with link-only shims: Mapper 4.0 and gralloc metadata
+          # must resolve against the real Android ABI libraries.
+
+          echo "64-bit vendor libraries: $(find device-sysroot/lib/aarch64-linux-android -type f | wc -l)"
+          echo "32-bit vendor libraries: $(find device-sysroot/lib/armv7a-linux-androideabi -type f | wc -l)"
+
+      - name: Stage Android VNDK libraries and generated graphics headers
+        run: |
+          # VNDK 31 matches the device vendor API level for link-time libraries.
+          git clone --depth=1 --filter=blob:none --sparse -b master \
+            https://android.googlesource.com/platform/prebuilts/vndk/v31 vndk31
+          git -C vndk31 sparse-checkout set \
+            arm/arch-arm-armv7-a-neon/shared \
+            arm64/arch-arm64-armv8-a/shared \
+            arm/include arm64/include
+
+          # VNDK 34 carries stable-AIDL graphics-common V4 and HIDL Mapper 4.0 headers.
+          git clone --depth=1 --filter=blob:none --sparse -b main \
+            https://android.googlesource.com/platform/prebuilts/vndk/v34 vndk34
+          # VNDK snapshots keep exported headers under each target-arch
+          # directory (for example arm64/include), not at repository root.
+          git -C vndk34 sparse-checkout set arm/include arm64/include
+          mkdir -p device-sysroot/include
+          cp -a vndk34/arm64/include/. device-sysroot/include/
+          # Merge ARM32-only exported headers if present; common headers are identical.
+          if [[ -d vndk34/arm/include ]]; then
+            cp -an vndk34/arm/include/. device-sysroot/include/
+          fi
+
+          # Platform C++ ABI: VNDK libraries export std::__1, whereas the
+          # NDK libc++ uses std::__ndk1. Use the matching VNDK headers/runtime.
+          mkdir -p device-sysroot/platform-cxx/include device-sysroot/platform-cxx/cxxabi
+          cp -a vndk31/arm64/include/external/libcxx/include/. \
+            device-sysroot/platform-cxx/include/
+          cp -a vndk31/arm64/include/external/libcxxabi/include/. \
+            device-sysroot/platform-cxx/cxxabi/
+          test -f device-sysroot/platform-cxx/include/string
+          test -f device-sysroot/platform-cxx/include/__config
+
+          stage_vndk_lib() {
+            local arch_root="$1" abi="$2" lib="$3" dest="${4:-$3}" src=""
+            src=$(find "$arch_root" -type f -path '*/shared/*' -name "$lib" -print -quit)
+            if [[ -z "$src" ]]; then
+              echo "Missing VNDK31 library: $lib under $arch_root" >&2
+              return 1
+            fi
+            cp -L "$src" "device-sysroot/lib/$abi/$dest"
+          }
+
+          for item in \
+            "arm64/arch-arm64-armv8-a aarch64-linux-android" \
+            "arm/arch-arm-armv7-a-neon armv7a-linux-androideabi"; do
+            read -r arch_dir abi <<< "$item"
+            arch_root="vndk31/$arch_dir"
+            mkdir -p "device-sysroot/lib/$abi"
+            for lib in \
+              libcutils.so libhardware.so libbase.so libhidlbase.so libbinder_ndk.so libsync.so \
+              libutils.so libgralloctypes.so libc++.so libnativewindow.so \
+              android.hardware.graphics.common@1.0.so \
+              android.hardware.graphics.common@1.1.so \
+              android.hardware.graphics.common@1.2.so; do
+              stage_vndk_lib "$arch_root" "$abi" "$lib"
+            done
+            # HIDL's VNDK snapshot stores this DSO without the conventional
+            # lib prefix; pkg-config -l requires libandroid...so at link time.
+            stage_vndk_lib "$arch_root" "$abi" \
+              android.hardware.graphics.mapper@4.0.so \
+              libandroid.hardware.graphics.mapper@4.0.so
+          done
+
+          test -f device-sysroot/include/generated-headers/hardware/interfaces/graphics/mapper/4.0/android.hardware.graphics.mapper@4.0_genc++_headers/gen/android/hardware/graphics/mapper/4.0/IMapper.h
+          test -f device-sysroot/include/generated-headers/hardware/interfaces/graphics/common/aidl/android.hardware.graphics.common-V4-ndk-source/gen/include/aidl/android/hardware/graphics/common/BufferUsage.h
+          echo "VNDK Mapper 4.0 HIDL and stable-AIDL headers staged."
+
+      - name: Fetch Android platform headers
+        run: |
+          mkdir -p aosp/system aosp/hardware aosp/frameworks
+          git clone --depth=1 --branch lineage-23.2 https://github.com/LineageOS/android_system_core.git aosp/system/core
+          git clone --depth=1 --branch lineage-23.2 https://github.com/LineageOS/android_hardware_libhardware.git aosp/hardware/libhardware
+          git clone --depth=1 --branch lineage-23.2 https://github.com/LineageOS/android_hardware_interfaces.git aosp/hardware/interfaces
+          git clone --depth=1 --branch lineage-23.2 https://github.com/LineageOS/android_frameworks_native.git aosp/frameworks/native
+
+      - name: Build unified Rock / Stone Android Mesa GLES and PanVK for ARM32 and ARM64
+        env:
+          MESA_BUILD_MODE: real
+          AOSP_ROOT: ${{ github.workspace }}/aosp
+          DEVICE_SYSROOT: ${{ github.workspace }}/device-sysroot
+          ANDROID_PLATFORM_API: "36"
+          ANDROID_NDK_API: "31"
+          BUILD_ARM32: "true"
+        run: bash scripts/build-mesa.sh "$ANDROID_NDK_HOME" "$GITHUB_WORKSPACE/mesa"
+
+      - name: Package complete ARM32 and ARM64 libraries
+        env:
+          PACKAGE_ARM64_ONLY: "false"
+        run: bash scripts/package-artifact.sh
+
+      - name: Upload Mesa ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-rock-stone
+          path: out/artifacts/mesa-rock-stone.zip
+          if-no-files-found: error
+          retention-days: 7
