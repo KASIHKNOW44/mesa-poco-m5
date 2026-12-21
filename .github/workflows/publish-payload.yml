@@ -1,0 +1,60 @@
+name: Publish Mesa payload release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish-payload.yml"
+  workflow_run:
+    workflows: ["Android Mesa library package"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.event_name == 'push' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate successful Mesa build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
+            SOURCE_RUN_ID="${{ github.event.workflow_run.id }}"
+            SOURCE_SHA="${{ github.event.workflow_run.head_sha }}"
+          else
+            SOURCE_RUN_ID="$(gh run list --workflow "Android Mesa library package" --status success --limit 1 --json databaseId -q '.[0].databaseId')"
+            SOURCE_SHA="$(gh run view "$SOURCE_RUN_ID" --json headSha -q .headSha)"
+          fi
+          test -n "$SOURCE_RUN_ID"
+          test -n "$SOURCE_SHA"
+          echo "SOURCE_RUN_ID=$SOURCE_RUN_ID" >> "$GITHUB_ENV"
+          echo "SOURCE_SHA=$SOURCE_SHA" >> "$GITHUB_ENV"
+          mkdir -p dist
+          if ! gh run download "$SOURCE_RUN_ID" --name mesa-poco-m5 -D dist; then
+            gh run download "$SOURCE_RUN_ID" --name mesa-rock-stone -D dist
+          fi
+          ASSET="$(find dist -maxdepth 2 -type f -name '*.zip' -print -quit)"
+          test -n "$ASSET"
+          if [[ "$ASSET" != "dist/mesa-poco-m5.zip" ]]; then
+            cp "$ASSET" dist/mesa-poco-m5.zip
+          fi
+          echo "PAYLOAD_ASSET=dist/mesa-poco-m5.zip" >> "$GITHUB_ENV"
+
+      - name: Publish immutable payload release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="mesa-payload-${SOURCE_SHA:0:12}"
+          NOTES="Mesa ARM32/ARM64 vendor libraries built from source workflow run $SOURCE_RUN_ID at commit $SOURCE_SHA. This release contains the package artifact only; device integration remains the responsibility of the consuming patcher."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PAYLOAD_ASSET" --clobber
+          else
+            gh release create "$TAG" "$PAYLOAD_ASSET#mesa-poco-m5.zip" --title "Mesa payload ${SOURCE_SHA:0:12}" --notes "$NOTES"
+          fi
