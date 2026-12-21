@@ -1,0 +1,10 @@
+/out/
+/mesa/
+/vendor-rock/
+/device-sysroot/
+/aosp/
+/vndk31/
+/vndk34/
+/host-tools/
+*.log
+*.tmp
